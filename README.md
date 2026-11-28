@@ -1,8 +1,8 @@
 # Qwen3.8-Flash-Next on Olares One (Strata + DFlash2 + 1M Context)
 
-Run **Qwen3.8-Flash-Next** (`UD-IQ4_XS` or `UD-Q3_K_XL`) locally on a single **Olares One** (Intel Core Ultra 9 275HX, RTX 5090 Laptop GPU 24 GB VRAM, 96 GB DDR5) with **Strata 0.1.70**, **DFlash2 speculative drafting**, **P-core pinned hybrid CPU/GPU expert streaming**, and **1M token context via INT8 KV streaming**.
+Run **Qwen3.8-Flash-Next** (`UD-IQ4_XS` or `UD-Q3_K_XL`) locally on a single **Olares One** (Intel Core Ultra 9 275HX, RTX 5090 Laptop GPU 24 GB VRAM, 96 GB DDR5) with **[Strata](https://github.com/Niko1221/Strata) `0.1.70`**, **DFlash2 speculative drafting**, **P-core pinned hybrid CPU/GPU expert streaming**, and **1M token context via INT8 KV streaming**.
 
-> **Lab note:** Every number below was measured on real hardware on November 28, 2026 — no cherry-picking, no synthetic extrapolations.
+> **Lab note:** Every number below was measured on real hardware on November 28, 2026 — no cherry-picking, no synthetic extrapolations. Full write-up at **[batschu.com/recipes/qwen3.8-flash-next-olares-one/](https://batschu.com/recipes/qwen3.8-flash-next-olares-one/)**.
 
 ---
 
@@ -15,7 +15,7 @@ Run **Qwen3.8-Flash-Next** (`UD-IQ4_XS` or `UD-Q3_K_XL`) locally on a single **O
 | GPU | NVIDIA GeForce RTX 5090 Laptop GPU (24 GB GDDR7, Blackwell `sm_120`, 175 W EC Perf Mode) |
 | System RAM | 96 GB DDR5 (~91 GiB usable) |
 | OS / Driver | Ubuntu 26.04.1 LTS · NVIDIA Driver `595.99.02` |
-| Engine | **Strata `0.1.70`** (with `sm_120` Blackwell perf optimizations enabled) |
+| Engine | **[Strata](https://github.com/Niko1221/Strata) `0.1.70`** (with `sm_120` Blackwell perf optimizations enabled) |
 
 ---
 
@@ -41,21 +41,66 @@ Run **Qwen3.8-Flash-Next** (`UD-IQ4_XS` or `UD-Q3_K_XL`) locally on a single **O
 
 ---
 
-## Key Tuning Findings (Don't Skip These)
+## Step-by-Step Setup (Fresh Olares One)
 
-1. **Pin to P-cores (`0-7`) ONLY**: Letting Strata's worker pool spill onto Intel E-cores cuts throughput more than in half (**94.1 tok/s → 41.2 tok/s**). Always launch with `taskset -c 0-7` and `--pool-affinity p-cores --pool-workers 7`.
-2. **Unlock 175 W GPU TGP on Olares One**: Install [`configs/olares-perfmode.service`](configs/olares-perfmode.service) to write the EC performance registers (`outb 0x302 0x60` and `outb 0x303 3`) at boot.
-3. **1M Context in 24 GB VRAM**: Combine `--kv int8 --kv-resident 32768 --max-context 1048576 --rope-scaling yarn --rope-scale 4 --yarn-orig-ctx 262144` so the hot 32K KV window stays in GPU VRAM while long history streams cleanly from 96 GB DDR5.
-4. **DFlash2 Confidence Threshold**: `--draft-conf 0.55` is a solid daily-driver default; bumping to `0.75` reached **97.6 tok/s** mean with **79.4%** acceptance on `UD-IQ4_XS`.
+### 1. Unlock 175 W GPU TGP on Olares One
+Install `ioport` (provides `/usr/bin/outb`) and enable the EC performance-mode unit:
+
+```bash
+sudo apt-get update && sudo apt-get install -y ioport curl jq
+sudo cp configs/olares-perfmode.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now olares-perfmode.service
+```
+
+### 2. Install Strata + Model Weights + DFlash2 Pack
+Install [Strata](https://github.com/Niko1221/Strata) (carries its own bundled Python 3.12 runtime and fetches the signed Blackwell `sm_120` engine + model pack):
+
+```bash
+curl -fsSL https://github.com/Niko1221/Strata/releases/latest/download/install.sh -o install.sh
+sh install.sh
+```
+
+Place or symlink the Strata distribution under `/opt/strata` (`engine/` + `control/` + `pack_ud_iq4xs/`), and download the `Qwen3.8-Flash-Next` GGUF shards (`UD-IQ4_XS` 4-shard GGUF or `UD-Q3_K_XL`) plus the DFlash2 drafter (`qwen3.8-flash-next-dflash2.strata1.q4_0-selq4.pack`) under `/srv/models/Qwen3.8-Flash-Next-GGUF/`.
+
+> Tip: Running `strata launch` interactively once can download the engine, pack the tokenizer/metadata, and fetch the tuned DFlash2 drafter (`0.34 GB`) automatically.
+
+### 3. Create API Key & Install Production Configs
+
+```bash
+sudo mkdir -p /etc/llama /var/log/llama-flash-next
+sudo chown -R "$USER:$USER" /var/log/llama-flash-next
+
+# Generate a random bearer token if you don't already have one
+if [ ! -f /etc/llama/api-key ]; then
+  openssl rand -hex 24 | sudo tee /etc/llama/api-key > /dev/null
+  sudo chown "$USER:$USER" /etc/llama/api-key
+  sudo chmod 600 /etc/llama/api-key
+fi
+
+sudo cp configs/strata-flash-next.json /etc/llama/strata-flash-next.json
+sudo cp configs/run-flash-next.sh /opt/strata/run-flash-next.sh
+sudo chmod +x /opt/strata/run-flash-next.sh
+sudo cp configs/strata-flash-next.service /etc/systemd/system/strata-flash-next.service
+```
+
+*(If your Linux username is not `olares`, update `User=` and `Group=` in `/etc/systemd/system/strata-flash-next.service`.)*
+
+### 4. Start & Verify
+
+```bash
+sudo systemctl daemon-reload
+sudo systemctl enable --now strata-flash-next.service
+bash scripts/smoke-test.sh
+```
 
 ---
 
-## Files Included
+## Key Tuning Findings (Don't Skip These)
 
-- [`configs/olares-perfmode.service`](configs/olares-perfmode.service) — Unlocks 175 W EC performance mode on Olares One
-- [`configs/strata-flash-next.json`](configs/strata-flash-next.json) — Production Strata config (`UD-IQ4_XS`, DFlash2, 1M YaRN + INT8 KV streaming)
-- [`configs/run-flash-next.sh`](configs/run-flash-next.sh) — P-core pinned launch wrapper (`taskset -c 0-7`)
-- [`configs/strata-flash-next.service`](configs/strata-flash-next.service) — systemd service unit exposing an OpenAI-compatible API on `:8080`
+1. **Pin to P-cores (`0-7`) ONLY**: Letting Strata's worker pool spill onto Intel E-cores cuts throughput more than in half (**94.1 tok/s → 41.2 tok/s**). Always keep `taskset -c 0-7` and `--pool-affinity p-cores --pool-workers 7`.
+2. **1M Context in 24 GB VRAM**: Combine `--kv int8 --kv-resident 32768 --max-context 1048576 --rope-scaling yarn --rope-scale 4 --yarn-orig-ctx 262144` so the hot 32K KV window stays in GPU VRAM while long history streams cleanly from 96 GB DDR5.
+3. **DFlash2 Confidence Threshold**: `--draft-conf 0.55` is a solid daily-driver default; bumping to `0.75` reached **97.6 tok/s** mean with **79.4%** acceptance on `UD-IQ4_XS`.
 
 ---
 
@@ -68,12 +113,12 @@ Set up Qwen3.8-Flash-Next (UD-IQ4_XS + DFlash2 + 1M context KV streaming) on thi
 https://github.com/batschu/Qwen3.8-Flash-Next-Olares-One-Strata
 
 Steps:
-1. Install and enable configs/olares-perfmode.service (requires outb / ioperm tooling) to unlock the 175 W EC performance profile, and verify nvidia-smi reports up to 175 W power capability.
-2. Verify Strata 0.1.70 is installed under /opt/strata (engine + control + packed UD-IQ4_XS tokenizer/metadata) and the Qwen3.8-Flash-Next UD-IQ4_XS GGUF shards + DFlash2 pack exist under /srv/models/Qwen3.8-Flash-Next-GGUF/.
-3. Generate an API key at /etc/llama/api-key (chmod 600, owned by the service user) if not already present.
+1. Install ioport (apt-get install -y ioport) and enable configs/olares-perfmode.service to unlock the 175 W EC performance profile.
+2. Verify Strata 0.1.70 (https://github.com/Niko1221/Strata) is installed under /opt/strata and the Qwen3.8-Flash-Next UD-IQ4_XS GGUF shards + DFlash2 pack exist under /srv/models/Qwen3.8-Flash-Next-GGUF/.
+3. Generate an API key at /etc/llama/api-key (chmod 600) if not already present.
 4. Install configs/strata-flash-next.json to /etc/llama/strata-flash-next.json, configs/run-flash-next.sh to /opt/strata/run-flash-next.sh (chmod +x), and configs/strata-flash-next.service to /etc/systemd/system/.
-5. Make sure taskset -c 0-7 and --pool-affinity p-cores --pool-workers 7 are preserved (never schedule workers on E-cores).
-6. Enable and start strata-flash-next.service, wait for http://127.0.0.1:8080/health, and run a smoke test completion against /v1/chat/completions to confirm DFlash2 drafting and tok/s.
+5. Preserve taskset -c 0-7 and --pool-affinity p-cores --pool-workers 7 (E-cores cut throughput in half).
+6. Enable and start strata-flash-next.service and run scripts/smoke-test.sh to confirm health and decode speed.
 ```
 
 ---
