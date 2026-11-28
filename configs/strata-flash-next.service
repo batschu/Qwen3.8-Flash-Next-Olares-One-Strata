@@ -1,0 +1,16 @@
+[Unit]
+Description=Strata: Qwen3.8-Flash-Next UD-IQ4_XS, DFlash2 + 1M KV streaming (OpenAI API on :8080)
+After=network-online.target nvidia-persistenced.service olares-perfmode.service
+Wants=network-online.target
+
+[Service]
+User=olares
+Group=olares
+LimitMEMLOCK=infinity
+LimitNOFILE=65536
+ExecStart=/opt/strata/run-flash-next.sh
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target
